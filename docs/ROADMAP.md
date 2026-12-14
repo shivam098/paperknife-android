@@ -1,5 +1,12 @@
 # PaperKnife for Android — roadmap
 
+## Done in 0.6.0
+
+- Edit text inside form XObjects (blocks of content a page draws as a whole, which some PDFs
+  put whole pages in): the block is moved onto the page first, checked to leave the page exactly
+  as it looked. Still to do: blocks with transparency groups, layers (optional content) or
+  accessibility tags, and encrypted files.
+
 ## Done in 0.5.1
 
 - The engine of PaperKnife for Windows, ported line by line, which passes every case of the

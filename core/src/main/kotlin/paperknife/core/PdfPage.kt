@@ -23,6 +23,7 @@ import paperknife.core.pdfium.PdfiumNative.FPDFBitmap_CreateEx
 import paperknife.core.pdfium.PdfiumNative.FPDFBitmap_Destroy
 import paperknife.core.pdfium.PdfiumNative.FPDFBitmap_FillRect
 import paperknife.core.pdfium.PdfiumNative.FPDFClipPath_CountPaths
+import paperknife.core.pdfium.PdfiumNative.FPDFFormObj_CountObjects
 import paperknife.core.pdfium.PdfiumNative.FPDFPage_CountObjects
 import paperknife.core.pdfium.PdfiumNative.FPDFPage_GenerateContent
 import paperknife.core.pdfium.PdfiumNative.FPDFPage_GetObject
@@ -150,7 +151,10 @@ class PdfPage internal constructor(
         }
     }
 
-    /** All top-level text runs, in drawing order. Text nested in form XObjects is not included. */
+    /**
+     * All text runs: those the page draws itself, in drawing order, then those inside the form
+     * XObjects it draws, in the order PDFium reads them.
+     */
     fun getTextRuns(): List<PdfTextRun> {
         synchronized(PdfiumLibrary.sync) {
             return TextLayout.build(handle, index).runs.map { it.run }
@@ -222,8 +226,30 @@ class PdfPage internal constructor(
         return if (obj != null && FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_TEXT) obj else null
     }
 
-    /** The page's top-level text objects and the runs they form, valid until the page changes. */
+    /** The page's text objects, including those inside form XObjects, and the runs they form, valid until the page changes. */
     internal fun getTextLayout(): PageTextLayout = TextLayout.build(handle, index)
+
+    /** The types (`FPDF_PAGEOBJ_*`) of the objects the page draws itself, in drawing order. */
+    internal fun getObjectTypes(): List<Int> {
+        val handle = handle
+        val types = IntArray(FPDFPage_CountObjects(handle))
+        for (i in types.indices) {
+            types[i] = FPDFPageObj_GetType(FPDFPage_GetObject(handle, i))
+        }
+
+        return types.asList()
+    }
+
+    /** How many objects the form XObject at [objectIndex] contains, or -1 when that isn't a form XObject. */
+    internal fun countFormObjects(objectIndex: Int): Int {
+        val handle = handle
+        if (objectIndex < 0 || objectIndex >= FPDFPage_CountObjects(handle)) {
+            return -1
+        }
+
+        val obj = FPDFPage_GetObject(handle, objectIndex)
+        return if (obj != null && FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_FORM) FPDFFormObj_CountObjects(obj) else -1
+    }
 
     /** The run that contains the page object at [objectIndex], with the objects it is made of. */
     internal fun getRunLayout(objectIndex: Int): TextRunLayout? =

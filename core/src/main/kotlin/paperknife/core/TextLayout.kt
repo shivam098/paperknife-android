@@ -4,6 +4,7 @@ import com.sun.jna.Pointer
 import paperknife.core.pdfium.FsMatrix
 import paperknife.core.pdfium.FsRectF
 import paperknife.core.pdfium.PdfiumLibrary
+import paperknife.core.pdfium.PdfiumNative.FPDF_PAGEOBJ_FORM
 import paperknife.core.pdfium.PdfiumNative.FPDF_PAGEOBJ_TEXT
 import paperknife.core.pdfium.PdfiumNative.FPDF_TEXTRENDERMODE_INVISIBLE
 import paperknife.core.pdfium.PdfiumNative.FPDFClipPath_CountPathSegments
@@ -12,6 +13,8 @@ import paperknife.core.pdfium.PdfiumNative.FPDFClipPath_GetPathSegment
 import paperknife.core.pdfium.PdfiumNative.FPDFFont_GetBaseFontName
 import paperknife.core.pdfium.PdfiumNative.FPDFFont_GetGlyphWidth
 import paperknife.core.pdfium.PdfiumNative.FPDFFont_GetIsEmbedded
+import paperknife.core.pdfium.PdfiumNative.FPDFFormObj_CountObjects
+import paperknife.core.pdfium.PdfiumNative.FPDFFormObj_GetObject
 import paperknife.core.pdfium.PdfiumNative.FPDFPage_CountObjects
 import paperknife.core.pdfium.PdfiumNative.FPDFPage_GetObject
 import paperknife.core.pdfium.PdfiumNative.FPDFPageObj_CountMarks
@@ -38,9 +41,11 @@ import paperknife.core.pdfium.PdfiumNative.FPDFTextObj_GetFont
 import paperknife.core.pdfium.PdfiumNative.FPDFTextObj_GetFontSize
 import paperknife.core.pdfium.PdfiumNative.FPDFTextObj_GetTextRenderMode
 import paperknife.core.pdfium.SizeT
+import paperknife.core.pdfium.toNativeLong
 import paperknife.core.support.DotNetChar
 import paperknife.core.support.DotNetFloat
 import paperknife.core.support.DotNetUtf8
+import paperknife.core.support.Ref
 import paperknife.core.support.dotNetTrimEnd
 import kotlin.math.abs
 import kotlin.math.sqrt
@@ -58,11 +63,33 @@ internal data class PagePoint(val x: Double, val y: Double)
 /** A displacement in a text space: along the baseline (U) and across it (V) (C#'s `(double U, double V)`). */
 internal data class TextSpaceOffset(val u: Double, val v: Double)
 
-/** A page's top-level text objects and the runs they form (C#'s `(Pieces, Runs)`), valid until the page changes. */
+/** A page's text objects, including those inside form XObjects, and the runs they form (C#'s `(Pieces, Runs)`), valid until the page changes. */
 internal data class PageTextLayout(val pieces: List<TextPiece>, val runs: List<TextRunLayout>)
 
-/** One top-level text object, as [TextLayout] sees it. */
-internal class TextPiece(val objectIndex: Int, val handle: Pointer) {
+/**
+ * One text object, as [TextLayout] sees it: one the page draws itself, or one inside a form
+ * XObject the page draws. The page's own objects keep their index among the page's objects;
+ * objects inside form XObjects are numbered after them, in the order PDFium reads them.
+ */
+internal class TextPiece(val objectIndex: Int, val handle: Pointer, path: IntArray? = null, container: Pointer? = null, toPage: FsMatrix? = null) {
+    /**
+     * Where the object is: its index among the page's objects, then, for an object inside a form
+     * XObject, its index among each form's objects on the way down.
+     */
+    val path: IntArray = path ?: intArrayOf(objectIndex)
+
+    /** Whether the page draws the object itself, rather than inside a form XObject. */
+    val isTopLevel: Boolean get() = path.size == 1
+
+    /** The form XObject the object is in, or null (C#'s 0) for the page's own objects. Only objects in the same one join a run. */
+    val container: Pointer? = container
+
+    /**
+     * For an object inside a form XObject, maps its position as PDFium reports it to page space:
+     * PDFium leaves out the transformations the forms are drawn with.
+     */
+    val toPage: FsMatrix? = toPage
+
     /**
      * The object's own characters in reading order, plus the spaces PDFium found between them
      * (for example for a large kerning adjustment), but not the gap after the last one.
@@ -155,12 +182,13 @@ internal class TextRunLayout(val run: PdfTextRun, val pieces: List<TextPiece>, s
 }
 
 /**
- * Groups a page's top-level text objects into the runs PaperKnife edits. Many PDFs draw a line
- * with one text object, but some draw every character as its own object (for example PDFs made
- * from web pages with wkhtmltopdf), or every word. Consecutive objects join a run when they
- * follow each other in reading order on the same baseline, close together, and look the same:
- * same font, size, orientation, colors, render mode, clipping and marked content. Use only while
- * holding [PdfiumLibrary.sync]; the result is valid until the page changes.
+ * Groups the text objects of a page into the runs PaperKnife edits: the page's own, and those
+ * inside the form XObjects it draws. Many PDFs draw a line with one text object, but some draw
+ * every character as its own object (for example PDFs made from web pages with wkhtmltopdf), or
+ * every word. Consecutive objects join a run when they follow each other in reading order on the
+ * same baseline, close together, in the same form XObject (or both on the page), and look the
+ * same: same font, size, orientation, colors, render mode, clipping and marked content. Use only
+ * while holding [PdfiumLibrary.sync]; the result is valid until the page changes.
  */
 internal object TextLayout {
     // Limits for joining two objects, in ems of the font size. Gaps between table cells are
@@ -180,6 +208,15 @@ internal object TextLayout {
                 val piece = TextPiece(i, obj)
                 pieces.add(piece)
                 byHandle[obj] = piece
+            }
+        }
+
+        // Objects inside form XObjects are numbered after the page's own, so those keep their indexes.
+        val nextIndex = Ref(count)
+        for (i in 0 until count) {
+            val obj = FPDFPage_GetObject(page, i)
+            if (obj != null && FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_FORM) {
+                addFormPieces(obj, intArrayOf(i), getMatrix(obj), pieces, byHandle, nextIndex)
             }
         }
 
@@ -215,7 +252,9 @@ internal object TextLayout {
 
                 // Spaces drawn as objects of their own sit between the words they separate.
                 var end = next
-                while (end < pieces.size && isSpacer(pieces[end]) && pieces[end].objectIndex == pieces[end - 1].objectIndex + 1) {
+                while (end < pieces.size && isSpacer(pieces[end]) && pieces[end].objectIndex == pieces[end - 1].objectIndex + 1
+                    && pieces[end].container == pieces[end - 1].container
+                ) {
                     end++
                 }
 
@@ -259,6 +298,75 @@ internal object TextLayout {
         return total
     }
 
+    /** [first] followed by [then], as PDF composes transformations. */
+    fun multiply(first: FsMatrix, then: FsMatrix): FsMatrix = FsMatrix(
+        a = ((first.a * then.a.toDouble()) + (first.b * then.c.toDouble())).toFloat(),
+        b = ((first.a * then.b.toDouble()) + (first.b * then.d.toDouble())).toFloat(),
+        c = ((first.c * then.a.toDouble()) + (first.d * then.c.toDouble())).toFloat(),
+        d = ((first.c * then.b.toDouble()) + (first.d * then.d.toDouble())).toFloat(),
+        e = ((first.e * then.a.toDouble()) + (first.f * then.c.toDouble()) + then.e).toFloat(),
+        f = ((first.e * then.b.toDouble()) + (first.f * then.d.toDouble()) + then.f).toFloat(),
+    )
+
+    /**
+     * Adds the text objects inside a form XObject, and inside the forms it draws, numbering every
+     * object in it from [next] in the order PDFium reads them.
+     *
+     * @param path The form's own path: its index among the page's objects, then among each form's on the way down.
+     * @param toPage Maps positions PDFium reports for the form's objects to page space.
+     */
+    private fun addFormPieces(form: Pointer, path: IntArray, toPage: FsMatrix, pieces: MutableList<TextPiece>, byHandle: MutableMap<Pointer, TextPiece>, next: Ref<Int>) {
+        val count = FPDFFormObj_CountObjects(form)
+        for (i in 0 until count) {
+            val obj = FPDFFormObj_GetObject(form, i.toUInt().toNativeLong())
+            val index = next.value++
+            if (obj == null) {
+                continue
+            }
+
+            val objectPath = path + i
+            when (FPDFPageObj_GetType(obj)) {
+                FPDF_PAGEOBJ_TEXT -> {
+                    val piece = TextPiece(index, obj, objectPath, form, toPage)
+                    pieces.add(piece)
+                    byHandle[obj] = piece
+                }
+                FPDF_PAGEOBJ_FORM -> {
+                    // A form drawn inside a form: its objects are reported in the space it is drawn in.
+                    addFormPieces(obj, objectPath, multiply(getMatrix(obj), toPage), pieces, byHandle, next)
+                }
+            }
+        }
+    }
+
+    /** The transformation PDFium reports for an object; for a form XObject, the one it is drawn with. */
+    private fun getMatrix(obj: Pointer): FsMatrix {
+        val matrix = FloatArray(FsMatrix.SIZE)
+        return if (FPDFPageObj_GetMatrix(obj, matrix) != 0) FsMatrix(matrix) else FsMatrix(a = 1f, d = 1f)
+    }
+
+    /** The page-space box around a rectangle that [m] maps to page space. */
+    private fun transform(rect: PdfRect, m: FsMatrix): PdfRect {
+        var minX = Double.MAX_VALUE
+        var minY = Double.MAX_VALUE
+        var maxX = -Double.MAX_VALUE
+        var maxY = -Double.MAX_VALUE
+        val xs = floatArrayOf(rect.left, rect.left, rect.right, rect.right)
+        val ys = floatArrayOf(rect.bottom, rect.top, rect.bottom, rect.top)
+        for (corner in 0 until 4) {
+            val x = xs[corner]
+            val y = ys[corner]
+            val pageX = (m.a * x.toDouble()) + (m.c * y.toDouble()) + m.e
+            val pageY = (m.b * x.toDouble()) + (m.d * y.toDouble()) + m.f
+            minX = minOf(minX, pageX)
+            minY = minOf(minY, pageY)
+            maxX = maxOf(maxX, pageX)
+            maxY = maxOf(maxY, pageY)
+        }
+
+        return PdfRect(minX.toFloat(), minY.toFloat(), maxX.toFloat(), maxY.toFloat())
+    }
+
     private fun readCharacters(textPage: Pointer, pieces: Map<Pointer, TextPiece>) {
         val texts = LinkedHashMap<TextPiece, StringBuilder>()
         val count = FPDFText_CountChars(textPage)
@@ -274,7 +382,7 @@ internal object TextLayout {
             val handle = FPDFText_GetTextObject(textPage, i)
             val piece = if (handle == null) null else pieces[handle]
             if (piece == null) {
-                // Text inside a form XObject isn't editable; it separates the text around it.
+                // A character of no text object PaperKnife knows separates the text around it.
                 previous = null
                 gap = TextGap.None
                 continue
@@ -345,7 +453,8 @@ internal object TextLayout {
         val handle = piece.handle
         val matrix = FloatArray(FsMatrix.SIZE)
         piece.hasMatrix = FPDFPageObj_GetMatrix(handle, matrix) != 0
-        piece.matrix = if (piece.hasMatrix) FsMatrix(matrix) else FsMatrix()
+        val toPage = piece.toPage
+        piece.matrix = if (!piece.hasMatrix) FsMatrix() else if (toPage != null) multiply(FsMatrix(matrix), toPage) else FsMatrix(matrix)
 
         val size = FloatArray(1)
         FPDFTextObj_GetFontSize(handle, size)
@@ -361,7 +470,9 @@ internal object TextLayout {
         val right = FloatArray(1)
         val top = FloatArray(1)
         if (FPDFPageObj_GetBounds(handle, left, bottom, right, top) != 0) {
-            piece.bounds = PdfRect(left[0], bottom[0], right[0], top[0])
+            val bounds = PdfRect(left[0], bottom[0], right[0], top[0])
+            val map = piece.toPage
+            piece.bounds = if (map != null) transform(bounds, map) else bounds
         }
 
         if (piece.hasCharacters && piece.font != null) {
@@ -444,7 +555,7 @@ internal object TextLayout {
 
     /** The separator between [previous] and [next] when they join one run (C#'s `TryJoin`), or null when they don't. */
     private fun tryJoin(previous: TextPiece, next: TextPiece): String? {
-        if (next.objectIndex != previous.objectIndex + 1 || !canJoin(previous, next)) {
+        if (next.objectIndex != previous.objectIndex + 1 || next.container != previous.container || !canJoin(previous, next)) {
             return null
         }
 
@@ -482,7 +593,7 @@ internal object TextLayout {
      */
     private fun tryJoinAcrossSpacers(previous: TextPiece, pieces: List<TextPiece>, first: Int, end: Int): Boolean {
         val next = pieces[end]
-        if (next.objectIndex != pieces[end - 1].objectIndex + 1 || !canJoin(previous, next)) {
+        if (next.objectIndex != pieces[end - 1].objectIndex + 1 || next.container != previous.container || !canJoin(previous, next)) {
             return false
         }
 

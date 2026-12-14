@@ -84,6 +84,11 @@ class Editor private constructor(private val session: DocumentSession) {
             fontName, isFontEmbedded, isFontSubset, fontSize, isInvisible,
         )
 
+        private fun TextRun.toEngine() = PdfTextRun(
+            pageIndex, objectIndex, objectCount, text, PdfRect(bounds.left, bounds.bottom, bounds.right, bounds.top),
+            fontName, isFontEmbedded, isFontSubset, fontSize, isInvisible,
+        )
+
         private fun EditResult.toApp() = EditOutcome(
             when (status) {
                 EditStatus.Applied -> EditOutcome.Status.Applied
@@ -119,7 +124,12 @@ class Editor private constructor(private val session: DocumentSession) {
 
     fun textRuns(page: Int): List<TextRun> = engine { session.getTextRuns(page).map { it.toApp() } }
 
-    fun textRun(page: Int, objectIndex: Int): TextRun? = engine { session.getTextRun(page, objectIndex)?.toApp() }
+    /**
+     * The run that stands where [previous], a run of this page read before an undo or redo, stood,
+     * or null when none does (the engine's findTextRun). Object indexes can change across the
+     * history, so a selection is kept this way.
+     */
+    fun findTextRun(page: Int, previous: TextRun): TextRun? = engine { session.findTextRun(page, previous.toEngine())?.toApp() }
 
     fun hitTest(page: Int, width: Int, height: Int, x: Int, y: Int): TextRun? =
         engine { session.hitTestText(page, width, height, x, y)?.toApp() }

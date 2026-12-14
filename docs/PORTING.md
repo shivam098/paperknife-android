@@ -145,8 +145,11 @@ Windows doesn't have.
   emulator (`scripts/ci-device-corpus.sh`), which isn't Windows, so the README's rules for other
   systems apply there.
 - Unit tests port the Windows tests the corpus doesn't cover (file syntax, Type 1 fonts, PDF
-  tools, saving, undo restoring the very snapshots, and the memory viewing pages keeps), and
-  `DotNetSupportTest` and its siblings check the helpers above against values computed with .NET.
+  tools, saving, undo restoring the very snapshots, finding the selected run again after undo,
+  the memory viewing pages keeps, and text in form XObjects), and `DotNetSupportTest` and its
+  siblings check the helpers above against values computed with .NET. Documents that Windows'
+  tests build with code this port doesn't have, such as the encrypted ones of `EncryptedPdf`,
+  come from the corpus, which stores the same bytes (`CorpusDocuments`).
 - The tests find the repository through the `paperknife.root` system property and load PDFium
   from `jna.library.path`; Gradle sets both (see `core/build.gradle.kts`). Files they write go
   in `core/build/test-folders`.

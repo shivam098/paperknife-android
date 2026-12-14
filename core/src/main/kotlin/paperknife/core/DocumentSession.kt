@@ -6,6 +6,7 @@ import paperknife.core.editing.ContentEditOutcome
 import paperknife.core.editing.ContentEditResult
 import paperknife.core.editing.ContentTextEdit
 import paperknife.core.editing.EditVerifier
+import paperknife.core.editing.FormUnwrap
 import paperknife.core.editing.RunChange
 import paperknife.core.editing.TextEquivalence
 import paperknife.core.editing.TextRunEdit
@@ -130,6 +131,41 @@ class DocumentSession private constructor(snapshot: PdfSnapshot, private val pas
         }
     }
 
+    /**
+     * The text run that stands where [previous], a run of this page read before an undo or redo,
+     * stood: the run with its first object if that still covers most of the same area, or else the
+     * run that covers most of it. Use this rather than the object index to keep a selection across
+     * the history: undoing an edit of text in a form XObject numbers the form's objects anew, and
+     * undoing a deletion moves the objects after it along. Null when no run covers at least half
+     * of the smaller of the two areas, so a selection is dropped rather than moved to other text.
+     */
+    fun findTextRun(pageIndex: Int, previous: PdfTextRun): PdfTextRun? {
+        synchronized(PdfiumLibrary.sync) {
+            throwIfDisposed()
+            if (!isValidPage(pageIndex) || previous.pageIndex != pageIndex) {
+                return null
+            }
+
+            val page = document.getPage(pageIndex)
+            val same = page.tryGetTextRun(previous.objectIndex)
+            if (same != null && sharedArea(same.bounds, previous.bounds) >= 0.5) {
+                return same
+            }
+
+            var best: PdfTextRun? = null
+            var bestShare = 0.5
+            for (run in page.getTextRuns()) {
+                val share = sharedArea(run.bounds, previous.bounds)
+                if (share > bestShare || (best == null && share == bestShare)) {
+                    best = run
+                    bestShare = share
+                }
+            }
+
+            return best
+        }
+    }
+
     fun hitTestText(pageIndex: Int, pixelWidth: Int, pixelHeight: Int, x: Int, y: Int): PdfTextRun? {
         synchronized(PdfiumLibrary.sync) {
             return getPage(pageIndex).hitTestText(pixelWidth, pixelHeight, x, y)
@@ -170,7 +206,8 @@ class DocumentSession private constructor(snapshot: PdfSnapshot, private val pas
      *
      * When PaperKnife can read the page's content with certainty, only the text-showing operations
      * involved change, in the content stream itself (see [ContentTextEdit]); otherwise
-     * PDFium regenerates the page.
+     * PDFium regenerates the page. Text in a form XObject is first moved onto the page, with the
+     * rest of the form's content (see [FormUnwrap]).
      *
      * @param objectIndex Any page object of the run, normally [PdfTextRun.objectIndex].
      */
@@ -197,89 +234,208 @@ class DocumentSession private constructor(snapshot: PdfSnapshot, private val pas
                 return EditResult.rejected(EditRejection.EditingRestricted, "The author of this PDF restricted editing.")
             }
 
-            val edit = if (deletes) {
-                TextRunEdit.deleteAll(layout.pieces.size)
+            return if (layout.pieces[0].isTopLevel) {
+                replaceRun(pageIndex, page, pagePieces, layout, text)
             } else {
-                TextRunEdit.plan(layout.pieces.map { p -> p.text }, layout.separators, text)
+                replaceTextInForm(pageIndex, layout.pieces[0].path, layout.pieces.map { p -> p.path }, text)
             }
-            val pageCount = document.pageCount
-            val countsBefore = page.countObjects()
-            val (width, height) = EditVerifier.checkSize(page.width, page.height)
+        }
+    }
 
-            var candidate: PdfSnapshot? = null
-            var change: RunChange? = null
-            var addedFont: String? = null
-            var glyphsToCheck: String? = null
-            var copyFont: String? = null
-            val content = getContentPage(pageIndex)
-            if (content != null) {
-                val prepared = try {
-                    ContentTextEdit.prepare(content, pagePieces, layout, edit)
-                } catch (ex: Exception) {
-                    if (!isReadFailure(ex)) {
-                        throw ex
-                    }
+    /** Replaces the text of a run the page draws itself (see [replaceText]). */
+    private fun replaceRun(pageIndex: Int, page: PdfPage, pagePieces: List<TextPiece>, layout: TextRunLayout, text: String): EditResult {
+        val deletes = text.isEmpty()
+        val edit = if (deletes) {
+            TextRunEdit.deleteAll(layout.pieces.size)
+        } else {
+            TextRunEdit.plan(layout.pieces.map { p -> p.text }, layout.separators, text)
+        }
+        val pageCount = document.pageCount
+        val countsBefore = page.countObjects()
+        val (width, height) = EditVerifier.checkSize(page.width, page.height)
 
-                    ContentEditResult(ContentEditOutcome.NotApplicable, ex.message)
+        var candidate: PdfSnapshot? = null
+        var change: RunChange? = null
+        var addedFont: String? = null
+        var glyphsToCheck: String? = null
+        var copyFont: String? = null
+        val content = getContentPage(pageIndex)
+        if (content != null) {
+            val prepared = try {
+                // The content stream draws the page's own text objects; text inside form XObjects is drawn elsewhere.
+                ContentTextEdit.prepare(content, pagePieces.filter { p -> p.isTopLevel }, layout, edit)
+            } catch (ex: Exception) {
+                if (!isReadFailure(ex)) {
+                    throw ex
                 }
 
-                if (prepared.outcome == ContentEditOutcome.Rejected) {
-                    return prepared.rejection!!
-                }
-
-                if (prepared.outcome == ContentEditOutcome.Ready) {
-                    candidate = PdfSnapshot.fromBytes(prepared.candidate!!)
-                    change = prepared.change!!
-                    addedFont = prepared.addedFont
-                    glyphsToCheck = prepared.glyphsToCheck
-                    copyFont = prepared.copyFont
-                }
-            }
-
-            if (candidate == null) {
-                val rewritten = Ref<PdfSnapshot?>(null)
-                val applied = Ref<RunChange?>(null)
-                val failure = rewriteWithPdfium(pageIndex, page, pagePieces, layout, edit, width, height, rewritten, applied)
-                if (failure != null) {
-                    return failure
-                }
-
-                candidate = rewritten.value!!
-                change = applied.value!!
+                ContentEditResult(ContentEditOutcome.NotApplicable, ex.message)
             }
 
-            val before = renderWithoutObjects(current, pageIndex, change!!.hiddenBefore, width, height)
-            var verified: PdfDocument? = PdfDocument.load(candidate, password)
-            try {
-                val edited = Ref<PdfTextRun?>(null)
-                val warnings = Ref<MutableList<String>>(ArrayList())
-                val problem = verifyTextEdit(
-                    verified!!, candidate, pageCount, change, countsBefore, before, pagePieces, glyphsToCheck, copyFont, edited, warnings,
+            if (prepared.outcome == ContentEditOutcome.Rejected) {
+                return prepared.rejection!!
+            }
+
+            if (prepared.outcome == ContentEditOutcome.Ready) {
+                candidate = PdfSnapshot.fromBytes(prepared.candidate!!)
+                change = prepared.change!!
+                addedFont = prepared.addedFont
+                glyphsToCheck = prepared.glyphsToCheck
+                copyFont = prepared.copyFont
+            }
+        }
+
+        if (candidate == null) {
+            val rewritten = Ref<PdfSnapshot?>(null)
+            val applied = Ref<RunChange?>(null)
+            val failure = rewriteWithPdfium(pageIndex, page, pagePieces, layout, edit, width, height, rewritten, applied)
+            if (failure != null) {
+                return failure
+            }
+
+            candidate = rewritten.value!!
+            change = applied.value!!
+        }
+
+        val before = renderWithoutObjects(current, pageIndex, change!!.hiddenBefore, width, height)
+        var verified: PdfDocument? = PdfDocument.load(candidate, password)
+        try {
+            val edited = Ref<PdfTextRun?>(null)
+            val warnings = Ref<MutableList<String>>(ArrayList())
+            val problem = verifyTextEdit(
+                verified!!, candidate, pageCount, change, countsBefore, before, pagePieces, glyphsToCheck, copyFont, edited, warnings,
+            )
+            if (problem != null) {
+                return EditResult.rejected(EditRejection.CollateralChange, problem)
+            }
+
+            commit(candidate, verified)
+            verified = null
+            val message = if (deletes) {
+                "Text deleted. Verified: nothing else on this page changed."
+            } else if (change.movedRest) {
+                "Text updated, and the rest of the line moved to fit. Verified: nothing else on this page changed."
+            } else {
+                "Text updated. Verified: nothing else on this page changed."
+            }
+            val details = if (addedFont == null) {
+                emptyList()
+            } else {
+                listOf(
+                    "This PDF contained only the letters it used from the font “$addedFont”, so PaperKnife added a complete copy of that font from its own fonts for the new text. The rest of the document still uses the PDF's own font.",
                 )
+            }
+            return EditResult.applied(message, warnings.value, edited.value, details)
+        } finally {
+            verified?.close()
+        }
+    }
+
+    /**
+     * Replaces the text of a run inside a form XObject. The forms on the way down to it are moved
+     * onto the page first, one at a time (see [FormUnwrap]), each checked to leave the page looking
+     * and reading exactly the same; the run is then edited as the page's own text. It is one step
+     * in the history: undo goes back to the document as it was, and a refused edit leaves it as it
+     * was.
+     *
+     * @param path The path of the run's first object (see [TextPiece.path]).
+     * @param runPaths The paths of all the run's objects.
+     */
+    private fun replaceTextInForm(pageIndex: Int, path: IntArray, runPaths: List<IntArray>, text: String): EditResult {
+        val original = current
+        val version = this.version
+        var staged = false
+
+        // C# reassigns the parameters as the forms are moved.
+        var firstPath = path
+        var paths = runPaths
+        try {
+            while (firstPath.size > 1) {
+                val formIndex = firstPath[0]
+                val objectCount = Ref(0)
+                val problem = unwrapForm(pageIndex, formIndex, objectCount)
                 if (problem != null) {
-                    return EditResult.rejected(EditRejection.CollateralChange, problem)
+                    return EditResult.rejected(EditRejection.PageNotEditable, problem)
                 }
 
-                commit(candidate, verified)
-                verified = null
-                val message = if (deletes) {
-                    "Text deleted. Verified: nothing else on this page changed."
-                } else if (change.movedRest) {
-                    "Text updated, and the rest of the line moved to fit. Verified: nothing else on this page changed."
-                } else {
-                    "Text updated. Verified: nothing else on this page changed."
-                }
-                val details = if (addedFont == null) {
-                    emptyList()
-                } else {
-                    listOf(
-                        "This PDF contained only the letters it used from the font “$addedFont”, so PaperKnife added a complete copy of that font from its own fonts for the new text. The rest of the document still uses the PDF's own font.",
-                    )
-                }
-                return EditResult.applied(message, warnings.value, edited.value, details)
-            } finally {
-                verified?.close()
+                staged = true
+                firstPath = movedPath(firstPath, formIndex, objectCount.value)
+                paths = paths.map { p -> movedPath(p, formIndex, objectCount.value) }
             }
+
+            // The run must now be the page's own text, made of the same objects as before.
+            val page = document.getPage(pageIndex)
+            val (pagePieces, runs) = page.getTextLayout()
+            val layout = runs.firstOrNull { r -> r.contains(firstPath[0]) }
+            if (layout == null || layout.pieces.size != paths.size ||
+                !layout.pieces.zip(paths).all { (piece, moved) -> piece.path.contentEquals(moved) }
+            ) {
+                return EditResult.rejected(EditRejection.PageNotEditable, FormUnwrap.CHANGED_MESSAGE)
+            }
+
+            val result = replaceRun(pageIndex, page, pagePieces, layout, text)
+            if (result.status != EditStatus.Applied) {
+                return result
+            }
+
+            // The edit committed on top of the page with its forms moved onto it; undo goes back to the original.
+            undoHistory[undoHistory.size - 1] = original
+            staged = false
+            return EditResult.applied(result.message, result.warnings, result.textRun, listOf(FormUnwrap.MOVED_DETAIL) + result.details)
+        } finally {
+            if (staged) {
+                replace(original, PdfDocument.load(original, password))
+                this.version = version
+            }
+        }
+    }
+
+    /**
+     * Moves the content of the form XObject at [formIndex] onto the page, without recording it in
+     * the history, once it is verified. Returns why it can't, or null.
+     *
+     * @param objectCount How many objects the form contained.
+     */
+    private fun unwrapForm(pageIndex: Int, formIndex: Int, objectCount: Ref<Int>): String? {
+        val page = document.getPage(pageIndex)
+        objectCount.value = page.countFormObjects(formIndex)
+        val types = page.getObjectTypes()
+        val unwrapped = try {
+            val file = PdfFile.tryOpen(current.memory) ?: return FormUnwrap.UNREADABLE_MESSAGE
+            if (file.isEncrypted) {
+                return FormUnwrap.ENCRYPTED_MESSAGE
+            }
+
+            val pages = file.getPages()
+            if (objectCount.value < 0 || pages == null || pages.size != document.pageCount) {
+                return FormUnwrap.UNREADABLE_MESSAGE
+            }
+
+            FormUnwrap.unwrap(file, pages[pageIndex], types, formIndex)
+        } catch (ex: Exception) {
+            if (!isReadFailure(ex)) {
+                throw ex
+            }
+
+            return FormUnwrap.UNREADABLE_MESSAGE
+        }
+
+        val unwrappedCandidate = unwrapped.candidate ?: return unwrapped.problem
+        val candidate = PdfSnapshot.fromBytes(unwrappedCandidate)
+        val (width, height) = EditVerifier.checkSize(page.width, page.height)
+        val before = page.render(width, height)
+        val (piecesBefore, _) = page.getTextLayout()
+        var verified: PdfDocument? = PdfDocument.load(candidate, password)
+        try {
+            if (!looksAndReadsTheSame(verified!!, document.pageCount, pageIndex, formIndex, objectCount.value, types.size, piecesBefore, before)) {
+                return FormUnwrap.CHANGED_MESSAGE
+            }
+
+            replace(candidate, verified)
+            verified = null
+            return null
+        } finally {
+            verified?.close()
         }
     }
 
@@ -931,24 +1087,84 @@ class DocumentSession private constructor(snapshot: PdfSnapshot, private val pas
         fun fromSnapshot(snapshot: PdfSnapshot, password: String? = null): DocumentSession = DocumentSession(snapshot, password, null)
 
         /**
+         * Whether a page with a form XObject moved onto it draws the same pixels, and has every text
+         * object it had, with the same text and placement: the form's objects in its place, and the
+         * objects after it further along by the number of objects the form had, less one.
+         */
+        private fun looksAndReadsTheSame(
+            verified: PdfDocument,
+            pageCount: Int,
+            pageIndex: Int,
+            formIndex: Int,
+            objectCount: Int,
+            countBefore: Int,
+            piecesBefore: List<TextPiece>,
+            before: RenderedBitmap,
+        ): Boolean {
+            if (verified.pageCount != pageCount) {
+                return false
+            }
+
+            val page = verified.getPage(pageIndex)
+            val (piecesAfter, _) = page.getTextLayout()
+            if (page.getObjectTypes().size != countBefore - 1 + objectCount || piecesAfter.size != piecesBefore.size) {
+                return false
+            }
+
+            val byPath = piecesAfter.associateBy { p -> p.path.joinToString("/") }
+            for (piece in piecesBefore) {
+                val moved = byPath[movedPath(piece.path, formIndex, objectCount).joinToString("/")]
+                if (moved == null || moved.hasCharacters != piece.hasCharacters || !TextEquivalence.areEquivalent(moved.text, piece.text) ||
+                    moved.fontName != piece.fontName || moved.renderMode != piece.renderMode || !sameMatrix(moved, piece)
+                ) {
+                    return false
+                }
+            }
+
+            return EditVerifier.countChangedPixels(before, page.render(before.width, before.height)) == 0
+        }
+
+        /**
+         * Where an object is after the content of the form XObject at [formIndex], which held
+         * [objectCount] objects, is moved onto the page in its place.
+         */
+        private fun movedPath(path: IntArray, formIndex: Int, objectCount: Int): IntArray = when {
+            path[0] < formIndex -> path
+            path[0] > formIndex -> intArrayOf(path[0] + objectCount - 1) + path.copyOfRange(1, path.size)
+            else -> intArrayOf(formIndex + path[1]) + path.copyOfRange(2, path.size)
+        }
+
+        /**
          * Whether a text object is placed and spaced as it was: the same matrix, and the same bounds,
          * which also change with letter and word spacing, as PDFium's page rewrite may drop them.
          */
         private fun sameGeometry(kept: TextPiece, piece: TextPiece): Boolean {
-            val m = piece.matrix
-            val tolerance = (maxOf(maxOf(abs(m.a), abs(m.b)), maxOf(abs(m.c), abs(m.d))) * 1e-4) + 1e-6
             val a = kept.bounds
             val b = piece.bounds
-            return kept.hasMatrix == piece.hasMatrix &&
-                abs(kept.matrix.e - m.e) <= 0.01 && abs(kept.matrix.f - m.f) <= 0.01 &&
-                abs(kept.matrix.a - m.a) <= tolerance && abs(kept.matrix.b - m.b) <= tolerance &&
-                abs(kept.matrix.c - m.c) <= tolerance && abs(kept.matrix.d - m.d) <= tolerance &&
+            return sameMatrix(kept, piece) &&
                 when {
                     a == null && b == null -> true
                     a != null && b != null -> abs(a.left - b.left) <= 0.01 && abs(a.bottom - b.bottom) <= 0.01 &&
                         abs(a.right - b.right) <= 0.01 && abs(a.top - b.top) <= 0.01
                     else -> false
                 }
+        }
+
+        /** Whether a text object has the same matrix: the same origin, size and orientation. */
+        private fun sameMatrix(kept: TextPiece, piece: TextPiece): Boolean {
+            val m = piece.matrix
+            val tolerance = (maxOf(maxOf(abs(m.a), abs(m.b)), maxOf(abs(m.c), abs(m.d))) * 1e-4) + 1e-6
+            return kept.hasMatrix == piece.hasMatrix &&
+                abs(kept.matrix.e - m.e) <= 0.01 && abs(kept.matrix.f - m.f) <= 0.01 &&
+                abs(kept.matrix.a - m.a) <= tolerance && abs(kept.matrix.b - m.b) <= tolerance &&
+                abs(kept.matrix.c - m.c) <= tolerance && abs(kept.matrix.d - m.d) <= tolerance
+        }
+
+        /** The share of the smaller of two rectangles that they have in common, from 0 to 1. */
+        private fun sharedArea(a: PdfRect, b: PdfRect): Double {
+            val common = PdfRect(maxOf(a.left, b.left), maxOf(a.bottom, b.bottom), minOf(a.right, b.right), minOf(a.top, b.top)).area
+            val smaller = minOf(a.area, b.area)
+            return if (smaller > 0) minOf(1.0, common / smaller) else if (a == b) 1.0 else 0.0
         }
 
         /**

@@ -14,12 +14,15 @@ class RenderedBitmap internal constructor(
 )
 
 /**
- * A piece of text as PaperKnife edits it: one or more consecutive top-level text objects that sit
- * next to each other on one baseline and look the same, usually a line or a table cell. Most
- * PDFs draw such text with one object, but some draw every character or word separately. Equal
- * like C#'s record: by value, with `float.Equals`.
+ * A piece of text as PaperKnife edits it: one or more consecutive text objects that sit next to
+ * each other on one baseline and look the same, usually a line or a table cell. Most PDFs draw
+ * such text with one object, but some draw every character or word separately. The objects are
+ * the page's own, or all in one form XObject the page draws. Equal like C#'s record: by value,
+ * with `float.Equals`.
  *
- * @param objectIndex Index of the run's first page object; the run spans [objectCount] consecutive objects.
+ * @param objectIndex Index of the run's first object; the run spans [objectCount] consecutive
+ *   objects. The objects in form XObjects are numbered after the page's own, in the order the page
+ *   draws them.
  * @param text The text, without trailing whitespace.
  */
 data class PdfTextRun(
