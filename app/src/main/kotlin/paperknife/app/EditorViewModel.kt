@@ -305,13 +305,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             setBusy(true, if (undo) "Undoing…" else "Redoing…")
             withContext(engine) { if (undo) editor.undo() else editor.redo() }
             refreshState()
-            setBusy(false)
 
             pageIndex = min(pageIndex, state.pageCount - 1)
             val index = pageIndex
 
-            // Object indexes can change across the history, so keep the selection by where the text stands.
-            val reselected = selectedRun?.let { run -> withContext(engine) { editor.findTextRun(index, run) } }
+            // Object indexes can change across the history, so keep the selection by where the text
+            // stands. Editing stays off until it's found: until then the selection's index may name other text.
+            val reselected = try {
+                selectedRun?.let { run -> withContext(engine) { editor.findTextRun(index, run) } }
+            } finally {
+                setBusy(false)
+            }
             select(reselected)
             banner = null
             renderPage()
