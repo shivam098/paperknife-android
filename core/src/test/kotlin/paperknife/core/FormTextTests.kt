@@ -99,7 +99,7 @@ class FormTextTests {
             val result = session.replaceText(0, find(session, "Hello World").objectIndex, "Hello PaperKnife")
 
             assertEquals(EditStatus.Applied, result.status)
-            assertEquals("Courier", result.textRun?.fontName)
+            assertEquals("Helvetica-Bold", result.textRun?.fontName)
             assertEquals("Helvetica", find(session, "Page text").fontName)
         }
     }
@@ -237,7 +237,7 @@ class FormTextTests {
             FormXObject("BT /F1 12 Tf 36 300 Td (Hello World) Tj ET\n", "/Matrix [2 0 0 2 0 0]"),
         )
 
-        /** A form whose /F1 is Courier, while the page's /F1 is Helvetica. */
+        /** A form whose /F1 is Helvetica-Bold, while the page's /F1 is Helvetica. */
         val formWithItsOwnF1 = FormXObject("BT /F1 24 Tf 72 700 Td (Hello World) Tj ET\n", resources = "<< /Font << /F1 4 0 R >> >>")
 
         /**
