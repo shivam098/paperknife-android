@@ -238,8 +238,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         documentName = name
         pageIndex = 0
         signatureWarningAccepted = false
-        refreshState()
+
+        // The selection and the list of text belong to the document open before: drop them before
+        // anything waits, so nothing can act on them in the newly opened one.
         select(null)
+        forgetRuns()
+        refreshState()
         renderPage()
         val signed = state.signatureCount > 0
         showMessage(
@@ -316,6 +320,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             } finally {
                 setBusy(false)
             }
+            forgetRuns()
             select(reselected)
             banner = null
             renderPage()
@@ -379,6 +384,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             setBusy(false)
             showResult(result)
             pageIndex = min(pageIndex, state.pageCount - 1)
+            forgetRuns()
             renderPage()
         }
     }
@@ -421,6 +427,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             setBusy(false)
             showResult(result)
             if (result.status == EditOutcome.Status.Applied) {
+                forgetRuns()
                 select(result.textRun)
                 renderPage()
             }
@@ -457,6 +464,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (!busy && index in runs.indices) {
             select(runs[index])
         }
+    }
+
+    /**
+     * Empties the list of the page's text when the document changes, until the page is drawn
+     * again. The list's runs were read before the change, and their object indexes may name other
+     * text now (text in a form XObject is numbered anew once an edit moves it onto the page), so
+     * picking one could edit a line the user didn't choose.
+     */
+    private fun forgetRuns() {
+        runs = emptyList()
     }
 
     /** Selects the text under a point of the drawn page, in its pixels. */
