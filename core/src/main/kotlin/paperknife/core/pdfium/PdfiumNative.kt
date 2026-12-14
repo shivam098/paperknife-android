@@ -247,7 +247,7 @@ internal object PdfiumNative {
 
     @JvmStatic external fun FPDFFormObj_CountObjects(formObject: Pointer?): Int
 
-    // The index is a C unsigned long: 32 bits on Windows (and 32-bit Android), 64 on macOS, Linux and Android.
+    // The index is a C unsigned long (NativeLong): 32 bits on Windows and 32-bit Android, 64 on macOS, Linux and 64-bit Android.
     @JvmStatic external fun FPDFFormObj_GetObject(formObject: Pointer?, index: NativeLong): Pointer?
 
     @JvmStatic external fun FPDFPage_GenerateContent(page: Pointer?): Int
