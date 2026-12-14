@@ -9,6 +9,7 @@ import paperknife.core.syntax.PdfFile
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -128,6 +129,22 @@ class FormTextTests {
             assertEquals(listOf(FormUnwrap.MOVED_DETAIL), result.details)
             assertTrue(session.undo())
             assertSame(original, session.currentSnapshot)
+        }
+    }
+
+    @Test
+    fun findTextRunAcrossUndoAndRedoOfAnEditInAFormFindsTheEditedLine() {
+        DocumentSession.fromSnapshot(FormPdf.singlePage(FormPdf.PRINTED_PAGE, FormPdf.printedForm)).use { session ->
+            val edited = session.replaceText(0, find(session, "This line must not move").objectIndex, "This line moved").textRun!!
+
+            // Moving the form onto the page numbered its objects anew: the edited line's index now names another line.
+            assertTrue(session.undo())
+            assertNotEquals("This line must not move", session.getTextRun(0, edited.objectIndex)?.text)
+            val original = session.findTextRun(0, edited)
+            assertEquals("This line must not move", original?.text)
+
+            assertTrue(session.redo())
+            assertEquals("This line moved", session.findTextRun(0, original!!)?.text)
         }
     }
 

@@ -131,6 +131,41 @@ class DocumentSession private constructor(snapshot: PdfSnapshot, private val pas
         }
     }
 
+    /**
+     * The text run that stands where [previous], a run of this page read before an undo or redo,
+     * stood: the run with its first object if that still covers most of the same area, or else the
+     * run that covers most of it. Use this rather than the object index to keep a selection across
+     * the history: undoing an edit of text in a form XObject numbers the form's objects anew, and
+     * undoing a deletion moves the objects after it along. Null when no run covers at least half
+     * of the smaller of the two areas, so a selection is dropped rather than moved to other text.
+     */
+    fun findTextRun(pageIndex: Int, previous: PdfTextRun): PdfTextRun? {
+        synchronized(PdfiumLibrary.sync) {
+            throwIfDisposed()
+            if (!isValidPage(pageIndex) || previous.pageIndex != pageIndex) {
+                return null
+            }
+
+            val page = document.getPage(pageIndex)
+            val same = page.tryGetTextRun(previous.objectIndex)
+            if (same != null && sharedArea(same.bounds, previous.bounds) >= 0.5) {
+                return same
+            }
+
+            var best: PdfTextRun? = null
+            var bestShare = 0.5
+            for (run in page.getTextRuns()) {
+                val share = sharedArea(run.bounds, previous.bounds)
+                if (share > bestShare || (best == null && share == bestShare)) {
+                    best = run
+                    bestShare = share
+                }
+            }
+
+            return best
+        }
+    }
+
     fun hitTestText(pageIndex: Int, pixelWidth: Int, pixelHeight: Int, x: Int, y: Int): PdfTextRun? {
         synchronized(PdfiumLibrary.sync) {
             return getPage(pageIndex).hitTestText(pixelWidth, pixelHeight, x, y)
@@ -1123,6 +1158,13 @@ class DocumentSession private constructor(snapshot: PdfSnapshot, private val pas
                 abs(kept.matrix.e - m.e) <= 0.01 && abs(kept.matrix.f - m.f) <= 0.01 &&
                 abs(kept.matrix.a - m.a) <= tolerance && abs(kept.matrix.b - m.b) <= tolerance &&
                 abs(kept.matrix.c - m.c) <= tolerance && abs(kept.matrix.d - m.d) <= tolerance
+        }
+
+        /** The share of the smaller of two rectangles that they have in common, from 0 to 1. */
+        private fun sharedArea(a: PdfRect, b: PdfRect): Double {
+            val common = PdfRect(maxOf(a.left, b.left), maxOf(a.bottom, b.bottom), minOf(a.right, b.right), minOf(a.top, b.top)).area
+            val smaller = minOf(a.area, b.area)
+            return if (smaller > 0) minOf(1.0, common / smaller) else if (a == b) 1.0 else 0.0
         }
 
         /**

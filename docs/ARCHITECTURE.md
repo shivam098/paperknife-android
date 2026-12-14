@@ -30,6 +30,11 @@ whose engine it runs, ported to Kotlin.
   moves the form's content onto the page, appended to the file, which must then look and read
   exactly the same; moving and editing are one undo step (see
   [text in form XObjects](https://github.com/shivam098/paperknife-windows/blob/main/docs/ARCHITECTURE.md#text-in-form-xobjects)).
+- **After undo or redo, the selection is kept by position** (`DocumentSession.findTextRun`): the
+  run with the selected run's first object if it still covers most of the same area, or else the
+  run that covers most of it, or none. Object indexes don't identify text across the history:
+  moving a form's content onto the page numbers its objects anew, and deleting text moves the
+  objects after it along.
 - **Behavior is the Windows engine's.** Every case of the shared
   [conformance corpus](../conformance/README.md) must give the same observations here.
 

@@ -7,13 +7,15 @@ import java.util.Locale
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
  * TextEditTests of PaperKnife for Windows that the corpus doesn't cover: the corpus compares the
- * files' bytes, and undo and redo must restore the very snapshots, which saving compares; and it
- * leaves out text with unpaired surrogates, which Swift strings can't hold.
+ * files' bytes, and undo and redo must restore the very snapshots, which saving compares; finding
+ * a run again after undo isn't a step of the corpus; and it leaves out text with unpaired
+ * surrogates, which Swift strings can't hold.
  */
 class TextEditTests {
     @Test
@@ -32,6 +34,20 @@ class TextEditTests {
             assertSame(edited, session.currentSnapshot)
             assertTrue(session.getTextRuns(0).any { r -> r.text == "Hello PaperKnife" })
             assertFalse(session.redo())
+        }
+    }
+
+    @Test
+    fun findTextRunAfterUndoingADeletionFindsTheSameLine() {
+        openRaw(RawPdf.BASE_CONTENT).use { session ->
+            val deleted = find(session, "Hello World")
+            session.replaceText(0, deleted.objectIndex, "")
+            val other = find(session, "This line must not move")
+
+            // Nothing stands where the deleted line stood; after undo, the other line's index names the deleted one.
+            assertNull(session.findTextRun(0, deleted))
+            assertTrue(session.undo())
+            assertEquals("This line must not move", session.findTextRun(0, other)?.text)
         }
     }
 
